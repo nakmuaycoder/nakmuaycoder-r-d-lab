@@ -1,0 +1,156 @@
+---
+title: "AI Training — Episode 1: Checkpoint Pacing Model & GPX Enrichment for Ultra-Trail Fueling"
+subtitle: "Moving to a plugin-based coaching stack: modeling checkpoint-to-checkpoint moving times from official UTMB splits to automatically annotate race GPX files with cutoffs and outgoing gels/iso counts."
+description: "How we pulled 43 official UTMB checkpoint splits across 9 races, benchmarked simple multiplicative and autoregressive pacing models with Leave-One-Race-Out CV, and designed a plugin skill that enriches raw race GPX files with cutoffs and outgoing fueling counts."
+author: "nakmuaycoder"
+date: "2026-12-25"
+categories: [ai-training, trail-running, pacing, gpx, mcp, skills]
+title-block-banner: true
+image: "pacing_mult_gt_vs_model_km.png"
+draft: false
+---
+
+As part of refactoring **Project Chiang M-AI** from a monolithic CLI into a modular **plugin architecture** (MCP servers + reusable skills), this new **AI Training** series documents each building block as it gets designed and validated on real data.
+
+This first episode tackles a concrete race-week problem: **official race GPX files rarely tell you what you actually need when leaving an aid station**—expected time to the next checkpoint, the cutoff clock, and how many gels, isotonic packets, and flasks to carry out.
+
+---
+
+## 1. The Goal: Smarter Race GPX Files for Drop Bags & Aid Stations
+
+During an ultra-trail, the biggest fueling mistake is not missing a segment time by 10 minutes—it is **forgetting how much slower you move after 8, 12, or 16 hours**.
+
+If you assume your early-race pace (~10.5 effort-km/h) holds all day on a 100K like *Chiangmai Thailand by UTMB Elephant 100*, you budget **~13h30** of moving time instead of **~19h15**. That leaves you short by **350–450 g of carbs** (~15 gels).
+
+The end goal for this module is simple:
+
+1. **Estimate checkpoint-to-checkpoint moving time** reliably enough to prepare drop bags (gels, iso, flasks) before the race.
+2. **Enrich the official race GPX file** by writing the cutoff time and outgoing fueling count directly into each checkpoint's `<wpt>` name so your watch/app reminds you on the trail.
+
+---
+
+## 2. Building the Dataset from Official UTMB Live Splits
+
+Using the UTMB Live API (`utmblive-api.utmb.world`), we pulled official checkpoint passings across **9 UTMB World Series & Major races** (from 20K to 100M):
+
+- **43 real moving segments**
+- **Strict rest-time exclusion**: every segment time is computed from **`exit[n] → entry[n+1]`** (`datetimeIn[n+1] - datetimeOut[n]`) so aid-station stops do not distort moving speed.
+- **Training load context**: paired with pre-race 90-day peak weekly running volume (`peak_km_90d`) extracted from historical TrainingPeaks exports.
+
+| Date | Race | Status | Official Time | Segments |
+| :--- | :--- | :---: | :---: | :---: |
+| 2026-12-04 | Chiangmai 2026 — Chiang Dao 160 | DNF | `16:37:21` (A6) | 6 |
+| 2026-09-25 | Nice Côte d'Azur 2026 — Levens–Nice 50K | F | `05:43:29` | 4 |
+| 2026-08-02 | Gauja Trail 2026 — 50K | F | `07:12:08` | 4 |
+| 2026-06-13 | Saint-Jacques 2026 — Grand Trail 100K | DNF | `09:00:30` (Lac) | 4 |
+| 2025-12-05 | Chiangmai 2025 — Elephant 100 | F | `21:07:34` | 10 |
+| 2025-06-15 | Saint-Jacques 2025 — Monistrail 50K | F | `08:05:03` | 6 |
+| 2025-04-27 | Grand Raid Ventoux 2025 — GRV 20K | F | `03:23:39` | 3 |
+| 2024-12-07 | Chiangmai 2024 — Hmong 50 | F | `08:18:20` | 5 |
+| 2024-06-15 | Saint-Jacques 2024 — Les Chibottes 20K | F | `01:55:26` | 1 |
+
+> **Real-world timing caveat:** Some checkpoints only have a single timing mat (`datetimeIn == datetimeOut`). On *Chiang Dao 160*, the **83.8 min** wait at **A6 Doi Mon Ngo** was cleanly recorded *after* `datetimeIn` (excluded from `A5 → A6`), whereas the **A5 drop-bag stop** had no separate exit scan—so that pause leaked into the `A5 → A6` moving time. That single stop explains the only large negative outlier (`-78.6 min`) in the error histogram below.
+
+---
+
+## 3. Modeling Moving Time: Simple Beats Clever
+
+Every model was evaluated strictly out-of-sample using **Leave-One-Race-Out Cross-Validation** (train on 8 races, predict the 9th race end-to-end).
+
+We define **effort-km** as `seg_kmeff = distance_km + elevation_gain_m / 100`, with cumulative `done_kmeff` and remaining `rem_kmeff`.
+
+### Model Benchmark (Segment Time in Minutes, LORO-CV)
+
+| Model | MAE (CV) | RMSE (CV) | R² (CV) |
+| :--- | :---: | :---: | :---: |
+| Trivial 1: Global median pace (1 number) | 22.7 min | 31.4 min | `+0.654` |
+| Trivial 2: Median pace by `% of race` (4 bins) | 18.9 min | 30.8 min | `+0.667` |
+| Trivial 3: Median pace by `effort-km` bucket (5 bins) | 14.2 min | 23.1 min | `+0.814` |
+| Additive linear Ridge (`kmeff, done, rem`) | 16.0 min | 24.1 min | `+0.797` |
+| **Multiplicative OLS** (`done, rem`) | **13.5 min** | **19.6 min** | **`+0.866`** |
+| **Multiplicative Ridge** (`done, rem, peak_km_90d`) | **13.0 min** | **19.0 min** | **`+0.873`** |
+
+Three clear takeaways stand out:
+
+1. **Zero-intercept multiplicative beats additive:**
+   ```text
+   pace_min_per_kmeff = a + b * done_kmeff + c * rem_kmeff
+   segment_minutes    = seg_kmeff * pace_min_per_kmeff
+   ```
+   The additive model had a negative intercept (`-26.1 min`), causing wild efficiency spikes on short segments (~3.5 effort-km on *Hmong 50* and *Monistrail 50K*). The multiplicative form guarantees `0 km = 0 min` and jumped **R² from `0.797` to `0.866`**.
+2. **Remaining distance matters continuously (no race-grade dummy needed):**
+   At the same `50 effort-km` already done, having `15` vs `210 effort-km` remaining naturally shifts pacing without brittle `20K / 50K / 100K / 100M` one-hot flags.
+3. **Training peaks need caution:**
+   Adding `peak_km_90d` yields a modest, clean improvement (`MAE 13.5 → 13.0 min`). Adding `peak_dp_90d` or `peak_h_90d` slightly *degrades* CV accuracy due to confounding (you log more D+ while preparing for longer, slower mountain ultras).
+
+### Efficiency Decay Across Races
+
+![Efficiency decay curve across 9 UTMB races](pacing_efficiency_decay.png){width="100%"}
+
+### Race-by-Race: Official Splits (GT) vs Multiplicative Ridge (LORO-CV)
+
+Plotted against **actual checkpoint km** with checkpoint names annotated directly on the curve:
+
+![Race-by-race efficiency comparison plotted against real checkpoint km](pacing_mult_gt_vs_model_km.png){width="100%"}
+
+### Error Distribution
+
+![Absolute and relative error histogram for the multiplicative Ridge model](pacing_error_histogram.png){width="100%"}
+
+- **Bias:** `+0.0 min` (balanced: `P10 = -18.9 min`, `P90 = +18.7 min`)
+- **Within ±15 min:** **28 / 43 segments (65%)**
+- **Within ±30 min:** **41 / 43 segments (95%)**
+- **Relative error:** `MAE = 11.4%` (`P10–P90 = [-14.1%, +16.2%]`)
+
+In practical nutrition terms (at 60–80 g carbs/h), a **13 min MAE** is **±13–17 g of carbs per segment—roughly half a gel**.
+
+---
+
+## 4. What About Autoregressive Models?
+
+We also checked whether an **AR(1) model on the pacing residuals** helps (`pace[t] = base_pace[t] + α * residual[t-1]`):
+
+- Residual lag-1 autocorrelation is strong: **`ρ = +0.572`** (`α ≈ 0.66`).
+- **For live, 1-step-ahead pacing during the race** (`t-1 → t`): AR(1) drops segment MAE from `14.7 → 12.7 min` (**`11.0 min` / `R² = +0.904`** excluding the A5 drop-bag outlier).
+- **For pre-race planning / total finish time from CP1**: it does *not* beat the static multiplicative model (`58 min` vs `55 min` total-race MAE), because the first split is noisy (start congestion, adrenaline).
+
+**Architecture choice:** use the **static multiplicative model** for pre-race GPX annotation and drop-bag prep, and keep **AR(1) on residuals** for future live recalculations.
+
+---
+
+## 5. Planned Plugin Design: Enriching Race GPX Files
+
+This pacing engine will ship as a dedicated **skill + deterministic function** inside the refactored `gemini-coach` plugin:
+
+```text
+Race Info Page (checkpoints, km, D+, cutoffs)
+        +
+Official Raw Race GPX (<trkpt> + optional <wpt>)
+        ↓
+[1] parse_race_checkpoints()     # Extract CP name, km, D+, cutoff time
+[2] estimate_segment_times()     # Multiplicative Ridge (done, rem, peak_km_90d)
+[3] compute_outgoing_fueling()   # Gels / iso / flasks (rules defined in next episode)
+[4] enrich_race_gpx()            # Update/create <wpt> names with cutoff & outgoing kit
+        ↓
+Ready-to-load GPX for watch / phone navigation
+```
+
+### Target `<wpt>` Naming Format (Example)
+
+When a runner reaches an aid station on race day, the waypoint name immediately shows **what needs to be ready when leaving** plus the **official cutoff**:
+
+```text
+A2 Ban Mae Mae [CO 11:30 | 2h35 | G:4 I:2 F:2]
+```
+
+- `CO 11:30` — official cutoff time at the checkpoint
+- `2h35` — model-estimated moving time to the *next* checkpoint
+- `G:4 I:2 F:2` — placeholder format for outgoing **Gels / Iso doses / Flasks** *(exact carb-per-hour, gel mass, flask volume, and safety-buffer rules will be finalized in the next episode)*
+
+---
+
+## Next Steps
+
+1. Implement the `pacing` module & GPX `<wpt>` writer inside the `coach-platform` MCP server.
+2. Add a `race-prep` skill that takes a race info page URL + raw GPX file and outputs the enriched GPX plus a printable drop-bag table.
+3. Plug in the exact **gels / iso / flasks** fueling rules in Episode 2.
